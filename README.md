@@ -1,3 +1,10 @@
+> **This is a fork of [chalimov/sole-ftms-ha](https://github.com/chalimov/sole-ftms-ha).** It changes how the integration connects, in `custom_components/ftms/__init__.py`. When the cached GATT service list has neither the Sole service nor Treadmill Data (2ACD), it clears the cache and connects once more. A connect that fails closes its link, so the treadmill can advertise again. A failed connect to a treadmill that is present is retried with Home Assistant's own backoff, not with a reload at each advertisement. A late disconnect of an old link no longer drops the new one. No belt or incline command is added or changed. `tests/` covers these cases.
+> Read branch **`gatt-cache-retry`**; `main` mirrors upstream unchanged.
+>
+> **The README below is upstream's**, unchanged.
+> An install step or link in it that names another repository, or a branch other than
+> `gatt-cache-retry`, does not give you the changes above.
+> To get this fork: `git clone -b gatt-cache-retry https://github.com/pete-jorgensen/sole-ftms-ha.git`.
 # Fitness Machine Service
 
 [Home Assistant](https://www.home-assistant.io/) [HACS](https://hacs.xyz/) custom component for working with fitness equipment with a Bluetooth interface.

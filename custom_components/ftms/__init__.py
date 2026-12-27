@@ -7,9 +7,12 @@ from enum import Enum
 from types import MappingProxyType
 
 import pyftms
-from bleak import BleakClient
 from bleak.uuids import normalize_uuid_str
-from bleak_retry_connector import close_stale_connections, establish_connection
+from bleak_retry_connector import (
+    BleakClientWithServiceCache,
+    close_stale_connections,
+    establish_connection,
+)
 from homeassistant.components import bluetooth
 from homeassistant.components.bluetooth.match import BluetoothCallbackMatcher
 from homeassistant.config_entries import ConfigEntry
@@ -225,23 +228,57 @@ from .sole_client import SOLE_SERVICE_UUID
 
 
 async def _patched_connect(self) -> None:
-    """Patched _connect that also discovers the Sole proprietary service."""
+    """Patched _connect that also discovers the Sole proprietary service.
+
+    A connect that fails closes its link: a treadmill that stays connected
+    stops advertising, and nothing else can reach it.
+    """
     if not self._need_connect or self.is_connected:
         return
 
+    try:
+        await _open_link(self)
+        await _start_session(self)
+    except BaseException:
+        await self.disconnect()
+        raise
+
+
+async def _open_link(self) -> None:
+    """Connect. Without treadmill data in the cached services, clear the cache and connect once more."""
     await close_stale_connections(self._device)
 
     _LOGGER.debug("Initialization (patched). Trying to establish connection.")
 
-    self._cli = await establish_connection(
-        client_class=BleakClient,
-        device=self._device,
-        name=self.name,
-        disconnected_callback=self._on_disconnect,
-        services=[FTMS_UUID, DIS_UUID, SOLE_SERVICE_UUID],
-    )
+    for attempt in (1, 2):
+        self._cli = await establish_connection(
+            client_class=BleakClientWithServiceCache,
+            device=self._device,
+            name=self.name,
+            disconnected_callback=self._on_disconnect,
+            services=[FTMS_UUID, DIS_UUID, SOLE_SERVICE_UUID],
+        )
+        services = self._cli.services
+        if (
+            attempt == 2
+            or services.get_service(SOLE_SERVICE_UUID) is not None
+            or services.get_characteristic(self._data_uuid) is not None
+        ):
+            break
+
+        _LOGGER.debug("No treadmill data in the cached services, clearing the cache")
+        try:
+            await self._cli.clear_cache()
+        except Exception:
+            _LOGGER.debug("clear_cache failed", exc_info=True)
+        await self.disconnect()
+        self._need_connect = True
 
     _LOGGER.debug("Connection success (patched).")
+
+
+async def _start_session(self) -> None:
+    """Set the static device information and subscribe."""
 
     # Sole F63 only — hardcode features, skip GATT feature read entirely.
     if not hasattr(self, "_device_info"):
@@ -268,18 +305,16 @@ async def _patched_connect(self) -> None:
 _FitnessMachineClass._connect = _patched_connect
 
 
-# --- Monkey-patch _on_disconnect to survive double-call ---
-# pyftms does `del self._cli` which crashes with AttributeError if
-# called twice (late BLE proxy disconnect for a stale connection).
-# The crash prevents our disconnect callback from firing → no reload.
+# --- Monkey-patch _on_disconnect to survive a stale or double call ---
+# pyftms does `del self._cli`, which must not hit a newer connection and
+# crashes with AttributeError if called twice (late BLE proxy disconnect
+# for a stale connection). Only the current client reports a disconnect.
 _original_on_disconnect = _FitnessMachineClass._on_disconnect
 
 
 def _safe_on_disconnect(self, cli):
-    if not hasattr(self, "_cli"):
-        _LOGGER.debug("_on_disconnect called but _cli already deleted, skipping")
-        if hasattr(self, "_disconnect_cb") and self._disconnect_cb:
-            self._disconnect_cb(self)
+    if getattr(self, "_cli", None) is not cli:
+        _LOGGER.debug("_on_disconnect called for a stale connection, skipping")
         return
     _original_on_disconnect(self, cli)
 
@@ -366,15 +401,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: FtmsConfigEntry) -> bool
                 srv_info.advertisement,
                 on_disconnect=_on_disconnect,
             )
-        except pyftms.NotFitnessMachineError:
-            _LOGGER.warning("Device found but not a valid FTMS device")
-
-    if ftms:
-        try:
             await ftms.connect()
         except Exception as exc:
-            _LOGGER.warning("FTMS connect failed: %s — entities will show unavailable", exc)
-            ftms = None
+            # The device is there: Home Assistant retries with its own backoff
+            raise ConfigEntryNotReady(f"FTMS connect failed: {exc}") from exc
+        if not ftms.is_connected:
+            raise ConfigEntryNotReady("FTMS connection lost during setup")
 
     coordinator = DataCoordinator(hass, ftms)
 
